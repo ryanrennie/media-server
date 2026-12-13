@@ -1,0 +1,109 @@
+const express = require('express');
+const cors = require('cors');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+app.use(cors());
+
+const IMAGE_DIR = path.join(__dirname, 'images');
+const VALID_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif']);
+
+// Map: id -> array of relative file paths (e.g., "1234.12" -> ["John - 1234.12/photo1.jpg", ...])
+const imageIndex = new Map();
+
+// Extracts "1234.12", "222.10", or "01.23" from folder names like "John - 1234.12" or filenames
+function extractId(relativePath) {
+  const normalized = relativePath.split(path.sep).join('/');
+  const segments = normalized.split('/');
+
+  for (let i = 0; i < segments.length; i++) {
+    const isFile = i === segments.length - 1;
+    // Strip file extension only on the final segment so ".12" in "1234.12" isn't treated as an extension
+    const target = isFile ? path.parse(segments[i]).name : segments[i];
+
+    // Matches digits.digits (e.g., 1234.12, 222.10, 01.23) bounded by non-digits or start/end
+    const match = target.match(/(?:^|[^\d.])(\d+\.\d+)(?:$|[^\d.])/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+function addToIndex(relativePath) {
+  const ext = path.extname(relativePath).toLowerCase();
+  if (!VALID_EXTS.has(ext)) return;
+
+  const id = extractId(relativePath);
+  if (!id) return;
+
+  const normalized = relativePath.split(path.sep).join('/');
+  if (!imageIndex.has(id)) {
+    imageIndex.set(id, []);
+  }
+
+  const list = imageIndex.get(id);
+  if (!list.includes(normalized)) {
+    list.push(normalized);
+    list.sort((a, b) => a.length - b.length || a.localeCompare(b));
+  }
+}
+
+function removeFromIndex(relativePath) {
+  const id = extractId(relativePath);
+  if (!id || !imageIndex.has(id)) return;
+
+  const normalized = relativePath.split(path.sep).join('/');
+  const updated = imageIndex.get(id).filter((item) => item !== normalized);
+
+  if (updated.length === 0) {
+    imageIndex.delete(id);
+  } else {
+    imageIndex.set(id, updated);
+  }
+}
+
+function buildIndex() {
+  imageIndex.clear();
+  const entries = fs.readdirSync(IMAGE_DIR, { recursive: true });
+  for (const entry of entries) {
+    addToIndex(entry);
+  }
+  console.log(`Indexed ${imageIndex.size} people/IDs in memory.`);
+}
+
+buildIndex();
+
+// Live watcher: keeps index accurate when files are added, renamed, or removed
+fs.watch(IMAGE_DIR, { recursive: true }, (eventType, filename) => {
+  if (!filename) return;
+  const fullPath = path.join(IMAGE_DIR, filename);
+
+  if (fs.existsSync(fullPath)) {
+    addToIndex(filename);
+  } else {
+    removeFromIndex(filename);
+  }
+});
+
+// Serve static image files with caching
+app.use('/files', express.static(IMAGE_DIR, { maxAge: '1d', immutable: true }));
+
+// API endpoint: GET /api/images/1234.12
+app.get('/api/images/:id', (req, res) => {
+  const files = imageIndex.get(req.params.id);
+
+  if (!files || files.length === 0) {
+    return res.status(404).json({ id: req.params.id, count: 0, images: [] });
+  }
+
+  const baseUrl = `${req.protocol}://${req.get('host')}/files`;
+  const urls = files.map((file) => `${baseUrl}/${encodeURI(file)}`);
+
+  res.json({
+    id: req.params.id,
+    count: urls.length,
+    images: urls,
+  });
+});
+
+app.listen(4000, () => console.log('Media server running at http://localhost:4000'));
